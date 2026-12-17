@@ -1823,18 +1823,20 @@ const ZIP = (() => {
     const dec = new TextDecoder(), map = new Map(); let q = 0;
     for (let k = 0; k < n && q + 46 <= cdb.length; k++) {
       if (cd.getUint32(q, true) !== 0x02014b50) break;
-      const method = cd.getUint16(q + 10, true), csize = cd.getUint32(q + 20, true), nl = cd.getUint16(q + 28, true), xl = cd.getUint16(q + 30, true), cl = cd.getUint16(q + 32, true), lo = cd.getUint32(q + 42, true);
-      map.set(dec.decode(cdb.subarray(q + 46, q + 46 + nl)), { method, csize, lo });
+      const method = cd.getUint16(q + 10, true), csize = cd.getUint32(q + 20, true), usize = cd.getUint32(q + 24, true), nl = cd.getUint16(q + 28, true), xl = cd.getUint16(q + 30, true), cl = cd.getUint16(q + 32, true), lo = cd.getUint32(q + 42, true);
+      map.set(dec.decode(cdb.subarray(q + 46, q + 46 + nl)), { method, csize, usize, lo });
       q += 46 + nl + xl + cl;
     }
     return {
       names: [...map.keys()],
+      size: name => map.get(name)?.usize ?? null,
       async get(name, type = '') {
         const e = map.get(name); if (!e) return null;
         const lh = new DataView(await file.slice(e.lo, e.lo + 30).arrayBuffer());
         const start = e.lo + 30 + lh.getUint16(26, true) + lh.getUint16(28, true);
         const data = file.slice(start, start + e.csize);
-        if (e.method === 0) return new Blob([data], { type });
+        // Copy the bytes out. Safari saves a slice of a file to IndexedDB as the whole file, so a slice would store the entire backup for every song.
+        if (e.method === 0) return new Blob([await data.arrayBuffer()], { type });
         if (e.method === 8 && typeof DecompressionStream !== 'undefined') return new Blob([await new Response(data.stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer()], { type });
         throw new Error('This backup uses a compression your browser can’t open.');
       }
@@ -4033,7 +4035,9 @@ async function importBackup(file) {
     if (mode === 'replace') { await DB.clear('audio'); await DB.clear('images'); for (const e of IMGS.values()) { URL.revokeObjectURL(e.m); URL.revokeObjectURL(e.t); } IMGS.clear(); for (const u of AURLS.values()) URL.revokeObjectURL(u); AURLS.clear(); }
     const aud = Object.entries(data.files?.audio || {}), imgs = Object.entries(data.files?.images || {}), total = aud.length + imgs.length; let done = 0;
     const step = () => { done++; const bar = m.$('#bkBar'), t = m.$('#bkTxt'); if (bar) bar.style.width = (done / Math.max(1, total) * 100).toFixed(0) + '%'; if (t) t.textContent = `Restoring file ${done} of ${total}…`; };
-    for (const [id, f] of aud) { if (mode === 'merge' && S.songs[id]) { step(); continue; } const b = await z.get(f.path, f.type); if (b) { await DB.put('audio', id, b); Player.forget(id); } step(); }
+    // A song already in the library keeps its audio, unless that audio came out wrong (an earlier import in Safari saved the whole backup for every song): then it's restored from the backup
+    const audioOk = async id => { const want = S.songs[id]?.file?.size; if (!want) return true; const have = await DB.get('audio', id).catch(() => null); return !!have && have.size === want; };
+    for (const [id, f] of aud) { if (mode === 'merge' && S.songs[id] && await audioOk(id)) { step(); continue; } const b = await z.get(f.path, f.type); if (b) { await DB.put('audio', id, b); dropAudioUrl(id); Player.forget(id); } step(); }
     for (const [key, path] of imgs) { const b = await z.get(path, 'image/jpeg'); if (b) await DB.put('images', key, b); step(); }
     const lib = data.lib || {}, stats = data.stats || {};
     if (mode === 'replace') {
